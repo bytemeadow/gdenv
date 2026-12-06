@@ -30,6 +30,7 @@ pub struct GodotRunner<D: DownloadClient> {
     godot_cli_arguments: Option<Vec<String>>,
     godot_project_path: Option<PathBuf>,
     pre_import: bool,
+    editor: bool,
 }
 
 impl<D: DownloadClient> GodotRunner<D> {
@@ -100,6 +101,10 @@ impl<D: DownloadClient> GodotRunner<D> {
                 .godot_cli_arguments
                 .clone()
                 .unwrap_or(spec_from_file.run_args),
+            editor_args: self
+                .godot_cli_arguments
+                .clone()
+                .unwrap_or(spec_from_file.editor_args),
             godot_project_dir: self
                 .godot_project_path
                 .clone()
@@ -148,7 +153,15 @@ impl<D: DownloadClient> GodotRunner<D> {
             working_dir: project_spec.godot_project_dir.clone(),
             args: ["--path".to_string(), ".".to_string()]
                 .into_iter()
-                .chain(project_spec.run_args.iter().cloned())
+                .chain(self.editor.then(|| "--editor".to_string()))
+                .chain(
+                    if self.editor {
+                        project_spec.editor_args.iter().cloned()
+                    } else {
+                        project_spec.run_args.iter().cloned()
+                    }
+                    .collect::<Vec<_>>(),
+                )
                 .collect(),
             failure_message: None,
         });
@@ -191,6 +204,11 @@ impl<D: DownloadClient> GodotRunner<D> {
     pub fn pre_import(self, pre_import: bool) -> Self {
         Self { pre_import, ..self }
     }
+
+    /// Launch the Godot editor (`--editor`) using `editor_args` instead of `run_args`.
+    pub fn editor(self, editor: bool) -> Self {
+        Self { editor, ..self }
+    }
 }
 
 impl<D: DownloadClient> Default for GodotRunner<D> {
@@ -202,6 +220,7 @@ impl<D: DownloadClient> Default for GodotRunner<D> {
             godot_cli_arguments: None,
             godot_project_path: None,
             pre_import: true,
+            editor: false,
         }
     }
 }
@@ -228,6 +247,7 @@ impl GodotRunner<GitHubClient> {
             godot_cli_arguments: None,
             godot_project_path: None,
             pre_import: true,
+            editor: false,
         })
     }
 }
