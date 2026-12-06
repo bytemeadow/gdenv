@@ -308,6 +308,23 @@ pub fn get_executable_path(config: &Config, version: &GodotVersion) -> Result<Pa
 pub fn update_symlink(original: &Path, link: &Path) -> Result<()> {
     if let Ok(metadata) = fs::symlink_metadata(link) {
         if metadata.file_type().is_symlink() {
+            // On Windows, directory symlinks must be removed with `remove_dir`
+            // (RemoveDirectoryW); `remove_file` on one fails with ERROR_ACCESS_DENIED.
+            // `Metadata::is_dir()` can't be used to tell them apart: Rust defines it as
+            // `!is_symlink() && is_directory()`, which is always false for any symlink.
+            // The raw FILE_ATTRIBUTE_DIRECTORY bit (set on the reparse point itself,
+            // independent of whether the target exists) is what actually distinguishes them.
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    fs::remove_dir(link)?;
+                } else {
+                    fs::remove_file(link)?;
+                }
+            }
+            #[cfg(not(windows))]
             fs::remove_file(link)?;
         } else {
             tracing::warn!(
