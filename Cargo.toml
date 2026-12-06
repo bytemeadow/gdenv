@@ -14,7 +14,7 @@ strip = true
 
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "The best command-line tool to install and switch between multiple versions of Godot."
 license = "MIT OR Apache-2.0"
