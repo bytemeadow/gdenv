@@ -95,7 +95,7 @@ fn extract_zip(archive_path: &Path, destination: &Path) -> Result<()> {
             None => continue,
         };
 
-        if file.name().ends_with('/') {
+        if file.name()?.ends_with('/') {
             // Directory
             fs::create_dir_all(&outpath)?;
         } else {
