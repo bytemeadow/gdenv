@@ -19,38 +19,37 @@ pub fn platform_suffix(os: &str, arch: &str) -> &'static str {
     }
 }
 
-/// Get platform patterns for asset matching, in order of preference
-pub fn get_platform_patterns(os: &str, arch: &str) -> Vec<&'static str> {
+/// Regex fragments identifying the editor archive for a platform, in order of
+/// preference (earlier entries win; later ones are compatible fallbacks such as
+/// x64 builds on Windows ARM or Intel builds on Apple Silicon via Rosetta).
+///
+/// Each fragment must match the whole platform part of an asset name, i.e. the
+/// text between `Godot_v<version>[_mono]_` and the optional `.exe` and the `.zip`
+/// extension. Names with anything extra there (`.debugsymbols`, `.dSYM`,
+/// `_headless`, `_server`, `_export_templates`, ...) never match, so new
+/// artifact types are ignored by default. An empty list means "unsupported".
+pub fn editor_platform_tokens(os: &str, arch: &str) -> Vec<&'static str> {
+    const LINUX_X86_64: &str = r"linux[._]x86_64|x11[._]64|linux\.64";
+    const LINUX_X86_32: &str = r"linux[._]x86_32|x11[._]32|linux\.32";
     match (os, arch) {
-        ("windows", "x86_64") => vec!["win64"],
-        ("windows", "x86") => vec!["win32", "win64"], // Fallback to 64-bit if 32-bit not available
-        ("macos", _) => vec!["macos"],                // macOS universal binaries
-        ("linux", "x86_64") => vec!["linux.x86_64", "linux_x86_64", "linux"], // Prefer specific, fallback to generic
-        ("linux", "x86") => vec![
-            "linux.x86_32",
-            "linux_x86_32",
-            "linux.x86_64",
-            "linux_x86_64",
-            "linux",
+        ("windows", "x86") => vec!["win32"],
+        ("windows", "aarch64") => vec!["windows_arm64", "win64"],
+        ("windows", _) => vec!["win64"],
+        ("macos", "x86_64") => vec![
+            r"(?:macos|osx)\.universal",
+            r"macos\.x86_64",
+            r"osx\.64|osx64|osx\.fat",
         ],
-        ("linux", "arm") => vec![
-            "linux.arm32",
-            "linux_arm32",
-            "linux.arm64",
-            "linux_arm64",
-            "linux",
-        ], // ARM32 preferred, but ARM64 compatible
-        ("linux", "aarch64") => vec![
-            "linux.arm64",
-            "linux_arm64",
-            "linux.x86_64",
-            "linux_x86_64",
-            "linux",
-        ], // ARM64 preferred
-        // Fallbacks
-        ("windows", _) => vec!["win64", "win32"],
-        ("linux", _) => vec!["linux.x86_64", "linux"],
-        _ => vec!["linux.x86_64", "linux"], // Ultimate fallback
+        ("macos", _) => vec![
+            r"(?:macos|osx)\.universal",
+            r"macos\.arm64",
+            r"osx\.64|osx64|osx\.fat",
+        ],
+        ("linux", "x86") => vec![LINUX_X86_32],
+        ("linux", "arm") => vec![r"linux[._]arm32"],
+        ("linux", "aarch64") => vec![r"linux[._]arm64"],
+        ("linux", _) => vec![LINUX_X86_64],
+        _ => vec![],
     }
 }
 
@@ -161,33 +160,12 @@ mod tests {
     }
 
     #[test]
-    fn test_platform_patterns_detection() {
-        // Test that we get valid platform patterns (this tests the current system)
-        let patterns = get_platform_patterns(std::env::consts::OS, std::env::consts::ARCH);
-        assert!(!patterns.is_empty());
-
-        // All patterns should be non-empty strings
-        for pattern in &patterns {
-            assert!(!pattern.is_empty());
+    fn test_editor_platform_tokens_for_current_system() {
+        let tokens = editor_platform_tokens(std::env::consts::OS, std::env::consts::ARCH);
+        assert!(!tokens.is_empty());
+        for token in &tokens {
+            assert!(regex::Regex::new(token).is_ok(), "invalid regex: {token}");
         }
-
-        // Should contain at least one valid pattern
-        let valid_patterns = [
-            "win64",
-            "win32",
-            "macos",
-            "linux.x86_64",
-            "linux.x86_32",
-            "linux.arm32",
-            "linux.arm64",
-            "linux",
-        ];
-
-        let has_valid_pattern = patterns.iter().any(|p| valid_patterns.contains(p));
-        assert!(
-            has_valid_pattern,
-            "No valid patterns found in: {patterns:?}"
-        );
     }
 
     #[test]

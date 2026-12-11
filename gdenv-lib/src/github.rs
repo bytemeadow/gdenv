@@ -2,12 +2,13 @@
 
 use crate::config::Config;
 use crate::download_client::DownloadClient;
-use crate::godot::get_platform_patterns;
+use crate::godot::editor_platform_tokens;
 use crate::godot_version::GodotVersion;
 use crate::logging::{progress_bar_style, spinner_style};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use colored::Colorize;
+use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -47,35 +48,48 @@ struct GitHubAssetJson {
 }
 
 impl GitHubRelease {
-    /// Find a Godot asset for the current platform
+    /// Find the Godot editor archive for the given platform.
+    ///
+    /// This is an allow-list: only names matching the editor archive shape are
+    /// considered, so other artifacts (debug symbols, headless builds,
+    /// templates, ...) are never matched.
     pub fn find_godot_asset(&self, is_dotnet: bool, os: &str, arch: &str) -> Result<&GitHubAsset> {
         if self.assets.is_empty() {
             bail!("There are no assets available to search for.");
         }
 
-        let platform_patterns = get_platform_patterns(os, arch);
+        // Tokens are in order of preference, so try them one at a time.
+        for token in editor_platform_tokens(os, arch) {
+            let shape = Regex::new(&format!(
+                r"(?i)^Godot_v[^_]+(?:_stable)?_(mono_)?(?:{token})(?:\.exe)?(-\w+)?\.zip$"
+            ))
+            .context("Invalid editor asset pattern")?;
 
-        // Try to find an asset matching our platform patterns (in order of preference)
-        for pattern in &platform_patterns {
-            if let Some(asset) = self.assets.iter().find(|asset| {
-                let name = asset.name.to_lowercase();
-                let has_platform = name.contains(pattern);
-                let has_godot = name.contains("godot");
-                let has_mono = name.contains("mono");
-                let is_zip = name.ends_with(".zip");
+            // (asset, is_hotfix), in release order.
+            let candidates: Vec<(&GitHubAsset, bool)> = self
+                .assets
+                .iter()
+                .filter_map(|asset| {
+                    let parts = shape.captures(&asset.name)?;
+                    (parts.get(1).is_some() == is_dotnet).then_some((asset, parts.get(2).is_some()))
+                })
+                .collect();
 
-                has_platform && has_godot && is_zip && (is_dotnet == has_mono)
-            }) {
+            // A hotfix build is the same version with a fix applied, so it wins
+            // over the plain archive when present. Currently, this only covers
+            // 3.3.1-stable on Windows (`win64.exe-fix48822.zip`).
+            if let Some((asset, _)) = candidates
+                .iter()
+                .find(|(_, hotfix)| *hotfix)
+                .or(candidates.first())
+            {
                 return Ok(asset);
             }
         }
 
-        let os = std::env::consts::OS;
-        let arch = std::env::consts::ARCH;
         bail!(
-            "No matching Godot asset found for the current platform: OS={}, ARCH={}",
-            os,
-            arch
+            "No matching Godot editor asset found for OS={os}, ARCH={arch}{}",
+            if is_dotnet { " (.NET)" } else { "" }
         );
     }
 
@@ -372,6 +386,17 @@ mod tests {
     fn test_find_godot_asset() -> Result<()> {
         // Create a mock release with various assets for all platforms
         let assets = vec![
+            // Debug symbol archives listed first must never be selected.
+            GitHubAssetJson {
+                name: "Godot_v4.2.1-stable_win64.exe.debugsymbols.zip".to_string(),
+                browser_download_url: "https://example.com/win64-debug".to_string(),
+                size: 1000,
+            },
+            GitHubAssetJson {
+                name: "Godot_v4.2.1-stable_linux.x86_64.debugsymbols.zip".to_string(),
+                browser_download_url: "https://example.com/linux64-debug".to_string(),
+                size: 1000,
+            },
             GitHubAssetJson {
                 name: "Godot_v4.2.1-stable_linux.x86_64.zip".to_string(),
                 browser_download_url: "https://example.com/linux64".to_string(),
@@ -420,6 +445,7 @@ mod tests {
         let asset = asset?;
         assert!(asset.name.to_lowercase().contains("godot"));
         assert!(!asset.name.to_lowercase().contains("mono"));
+        assert!(!asset.name.to_lowercase().contains("debugsymbols"));
 
         // Test finding .NET asset
         let dotnet_asset =
@@ -427,6 +453,29 @@ mod tests {
         assert!(dotnet_asset.is_ok());
         let dotnet_asset = dotnet_asset?;
         assert!(dotnet_asset.name.to_lowercase().contains("mono"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_godot_asset_prefers_hotfix_build() -> Result<()> {
+        let asset = |name: &str| GitHubAssetJson {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.com/{name}"),
+            size: 1000,
+        };
+        // Both orders, so the choice can't depend on the order GitHub lists assets in.
+        let plain = "Godot_v3.3.1-stable_win64.exe.zip";
+        let hotfix = "Godot_v3.3.1-stable_win64.exe-fix48822.zip";
+        for names in [[plain, hotfix], [hotfix, plain]] {
+            let release = GitHubRelease::from_json_struct(&GitHubReleaseJson {
+                tag_name: "3.3.1-stable".to_string(),
+                assets: names.into_iter().map(asset).collect(),
+            })?;
+            assert_eq!(
+                release.find_godot_asset(false, "windows", "x86_64")?.name,
+                hotfix
+            );
+        }
         Ok(())
     }
 
@@ -497,5 +546,352 @@ mod tests {
             "Duplicate normal releases were not deduped!"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test_helpers {
+    use super::*;
+    use regex::Regex;
+
+    pub const FIXTURE: &str = include_str!("test_helpers/release_assets.txt");
+
+    /// The recorded pick for one platform: `None` means no asset is expected.
+    pub struct Expectation {
+        pub os: String,
+        pub arch: String,
+        pub standard: Option<String>,
+        pub dotnet: Option<String>,
+    }
+
+    pub struct FixtureRelease {
+        pub tag: String,
+        pub names: Vec<String>,
+        pub expected: Vec<Expectation>,
+    }
+
+    /// A block of the fixture file, with `{tag}` placeholders still in place.
+    pub struct RawBlock<'a> {
+        pub tags: Vec<&'a str>,
+        pub templates: Vec<&'a str>,
+        pub expectations: Vec<&'a str>,
+    }
+
+    pub fn raw_blocks(fixture: &str) -> Vec<RawBlock<'_>> {
+        fixture
+            .split("\n@ ")
+            .skip(1)
+            .map(|block| {
+                let (tags, rest) = block.split_once('\n').unwrap_or((block, ""));
+                let lines: Vec<&str> = rest
+                    .lines()
+                    .map(str::trim_end)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                RawBlock {
+                    tags: tags.trim().split(',').collect(),
+                    templates: lines
+                        .iter()
+                        .copied()
+                        .filter(|line| !line.starts_with("> "))
+                        .collect(),
+                    expectations: lines
+                        .iter()
+                        .filter_map(|line| line.strip_prefix("> "))
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    pub fn parse_expectation(line: &str, tag: &str) -> Expectation {
+        let (platform, picks) = line.split_once(": ").expect("expectation needs ': '");
+        let (os, arch) = platform.split_once('/').expect("platform needs 'os/arch'");
+        let (standard, dotnet) = picks.split_once(" | ").expect("picks need ' | '");
+        let name = |template: &str| (template != "-").then(|| template.replace("{tag}", tag));
+        Expectation {
+            os: os.to_string(),
+            arch: arch.to_string(),
+            standard: name(standard),
+            dotnet: name(dotnet),
+        }
+    }
+
+    pub fn load_fixture() -> Vec<FixtureRelease> {
+        raw_blocks(FIXTURE)
+            .into_iter()
+            .flat_map(|block| {
+                block
+                    .tags
+                    .iter()
+                    .map(|&tag| FixtureRelease {
+                        tag: tag.to_string(),
+                        names: block
+                            .templates
+                            .iter()
+                            .map(|template| template.replace("{tag}", tag))
+                            .collect(),
+                        expected: block
+                            .expectations
+                            .iter()
+                            .map(|line| parse_expectation(line, tag))
+                            .collect(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    pub fn release_from(tag: &str, names: &[String]) -> Option<GitHubRelease> {
+        Some(GitHubRelease {
+            version: GodotVersion::new(tag, false).ok()?,
+            assets: names
+                .iter()
+                .map(|name| GitHubAsset {
+                    name: name.clone(),
+                    browser_download_url: format!("https://example.com/{name}"),
+                    size: 1,
+                })
+                .collect(),
+        })
+    }
+
+    /// Prints which asset `find_godot_asset` would download for every release,
+    /// with the release's version shown as `<ver>` so the names line up.
+    pub fn print_picks(os: &str, arch: &str) {
+        // The version in an asset name can differ from the release tag
+        // (e.g. tag `3.2-alpha0-unofficial`, assets `Godot_v3.2-alpha0_*`).
+        let version_in_name = Regex::new(r"^Godot_v[^_]+").unwrap();
+        let pick = |release: &GitHubRelease, is_dotnet| {
+            release.find_godot_asset(is_dotnet, os, arch).map_or_else(
+                |_| "-- none --".to_string(),
+                |asset| {
+                    version_in_name
+                        .replace(&asset.name, "Godot_v<ver>")
+                        .into_owned()
+                },
+            )
+        };
+
+        // Newest first, using gdenv's own version ordering.
+        let mut releases: Vec<_> = load_fixture()
+            .into_iter()
+            .filter_map(|fixture| Some((release_from(&fixture.tag, &fixture.names)?, fixture.tag)))
+            .collect();
+        releases.sort_by(|(a, _), (b, _)| b.version.cmp(&a.version));
+
+        let rows: Vec<(&str, String, String)> = releases
+            .iter()
+            .map(|(release, tag)| (tag.as_str(), pick(release, false), pick(release, true)))
+            .collect();
+        // Runs of 2+ releases with identical picks become one `newest..oldest` row.
+        let entries: Vec<(String, &str, &str)> = rows
+            .chunk_by(|a, b| a.1 == b.1 && a.2 == b.2)
+            .flat_map(|run| match run {
+                [first, .., last] if run.len() >= 2 => {
+                    vec![(format!("{}..{}", first.0, last.0), &*first.1, &*first.2)]
+                }
+                _ => run
+                    .iter()
+                    .map(|(tag, standard, dotnet)| (tag.to_string(), &**standard, &**dotnet))
+                    .collect(),
+            })
+            .collect();
+
+        let label_width = entries.iter().map(|e| e.0.len()).max().unwrap_or(0) + 2;
+        let standard_width = entries.iter().map(|e| e.1.len()).max().unwrap_or(0) + 2;
+        let body: String = entries
+            .iter()
+            .map(|(label, standard, dotnet)| {
+                format!(
+                    "{label:<label_width$}{standard:<standard_width$}{dotnet}
+"
+                )
+            })
+            .collect();
+
+        println!(
+            "
+#### {os}/{arch} ####
+{:<label_width$}{:<standard_width$}.NET
+{body}",
+            "release", "standard"
+        );
+    }
+}
+
+/// Runs `find_godot_asset` against the asset lists of every real release in
+/// `godotengine/godot-builds` and compares the result with the picks recorded in
+/// `test_helpers/release_assets.txt`.
+///
+/// Fixture format: a block starts with `@ <tag>,<tag>,...` (releases with identical
+/// assets share a block), followed by one asset name per line (`{tag}` stands in for
+/// the release tag), followed by one expectation line per platform:
+/// `> <os>/<arch>: <standard asset or -> | <.NET asset or ->`.
+#[cfg(test)]
+mod real_release_asset_tests {
+    use super::test_helpers::*;
+
+    const FIXTURE_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/test_helpers/release_assets.txt"
+    );
+
+    const PLATFORMS: &[(&str, &str)] = &[
+        ("windows", "x86_64"),
+        ("windows", "x86"),
+        ("windows", "aarch64"),
+        ("linux", "x86_64"),
+        ("linux", "x86"),
+        ("linux", "aarch64"),
+        ("linux", "arm"),
+        ("macos", "aarch64"),
+        ("macos", "x86_64"),
+    ];
+
+    #[test]
+    fn picks_match_recorded_expectations_for_every_real_release() {
+        let releases = load_fixture();
+        assert!(releases.len() > 300, "fixture should hold every release");
+
+        let mismatches: Vec<String> = releases
+            .iter()
+            .flat_map(|fixture| {
+                let Some(release) = release_from(&fixture.tag, &fixture.names) else {
+                    return vec![format!("{}: unparseable tag", fixture.tag)];
+                };
+                let missing = PLATFORMS
+                    .iter()
+                    .filter(|(os, arch)| {
+                        !fixture.expected.iter().any(|e| e.os == *os && e.arch == *arch)
+                    })
+                    .map(|(os, arch)| format!("{}: no expectation for {os}/{arch}", fixture.tag));
+                let wrong = fixture.expected.iter().flat_map(|e| {
+                    [(false, &e.standard), (true, &e.dotnet)]
+                        .into_iter()
+                        .filter_map(|(is_dotnet, expected)| {
+                            let picked = release.find_godot_asset(is_dotnet, &e.os, &e.arch);
+                            let picked = picked.ok().map(|asset| asset.name.as_str());
+                            (picked != expected.as_deref()).then(|| {
+                                format!(
+                                    "{} {}/{} dotnet={is_dotnet}: expected {expected:?}, got {picked:?}",
+                                    fixture.tag, e.os, e.arch
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                missing.chain(wrong).collect()
+            })
+            .collect();
+
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatches (first 30 shown). If the change is intended, review it and run \
+             `cargo test -p gdenv-lib update_expected_picks -- --ignored`:\n{}",
+            mismatches.len(),
+            mismatches
+                .iter()
+                .take(30)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    /// Rewrites the expectation lines in the fixture file from what
+    /// `find_godot_asset` currently picks. Review the resulting diff before
+    /// committing it: that review is what makes the recorded picks trustworthy.
+    #[test]
+    #[ignore = "rewrites test_helpers/release_assets.txt; run manually"]
+    fn update_expected_picks() {
+        let header: String = FIXTURE
+            .lines()
+            .take_while(|line| line.starts_with('#'))
+            .map(|line| format!("{line}\n"))
+            .collect();
+
+        let blocks: String = raw_blocks(FIXTURE)
+            .iter()
+            .map(|block| {
+                let tag = block.tags[0];
+                let names: Vec<String> = block
+                    .templates
+                    .iter()
+                    .map(|template| template.replace("{tag}", tag))
+                    .collect();
+                let release = release_from(tag, &names).expect("fixture tag should parse");
+                let template_of = |is_dotnet: bool, os: &str, arch: &str| {
+                    release
+                        .find_godot_asset(is_dotnet, os, arch)
+                        .ok()
+                        .and_then(|asset| names.iter().position(|name| *name == asset.name))
+                        .map_or("-", |index| block.templates[index])
+                };
+                let expectations: String = PLATFORMS
+                    .iter()
+                    .map(|(os, arch)| {
+                        format!(
+                            "> {os}/{arch}: {} | {}\n",
+                            template_of(false, os, arch),
+                            template_of(true, os, arch)
+                        )
+                    })
+                    .collect();
+                format!(
+                    "@ {}\n{}\n{expectations}",
+                    block.tags.join(","),
+                    block.templates.join("\n")
+                )
+            })
+            .collect();
+
+        std::fs::write(FIXTURE_PATH, format!("{header}{blocks}")).unwrap();
+    }
+
+    /// Manual helper: prints the picks for every platform in one run.
+    /// `cargo test -p gdenv-lib show_picks_all -- --ignored --nocapture`
+    #[test]
+    #[ignore = "manual helper; run with --ignored --nocapture"]
+    fn show_picks_all() {
+        PLATFORMS.chunk_by(|a, b| a.0 == b.0).for_each(|platforms| {
+            println!(
+                "
+{}
+#### {}",
+                "#".repeat(80),
+                platforms[0].0
+            );
+            platforms
+                .iter()
+                .for_each(|&(os, arch)| print_picks(os, arch));
+        });
+    }
+
+    /// Manual helpers, one per platform. Run e.g.:
+    /// `cargo test -p gdenv-lib show_picks_windows_x86_64 -- --ignored --nocapture`
+    /// or all of them with `show_picks_`.
+    macro_rules! show_picks {
+        ($($name:ident: $os:literal, $arch:literal;)*) => {
+            $(
+                #[test]
+                #[ignore = "manual helper; run with --ignored --nocapture"]
+                fn $name() {
+                    print_picks($os, $arch);
+                }
+            )*
+        };
+    }
+
+    show_picks! {
+        show_picks_windows_x86_64: "windows", "x86_64";
+        show_picks_windows_x86: "windows", "x86";
+        show_picks_windows_aarch64: "windows", "aarch64";
+        show_picks_linux_x86_64: "linux", "x86_64";
+        show_picks_linux_x86: "linux", "x86";
+        show_picks_linux_aarch64: "linux", "aarch64";
+        show_picks_linux_arm: "linux", "arm";
+        show_picks_macos_x86_64: "macos", "x86_64";
+        show_picks_macos_aarch64: "macos", "aarch64";
     }
 }
