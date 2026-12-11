@@ -120,7 +120,7 @@ impl ListCommand {
     ) {
         ui::info(&format!(
             "{}",
-            &"Recent Godot releases available from GitHub:"
+            "Recent Godot releases available from GitHub:"
                 .underline()
                 .green()
         ));
