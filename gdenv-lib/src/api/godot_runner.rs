@@ -72,6 +72,7 @@ impl<D: DownloadClient> GodotRunner<D> {
                         godot_version: self.godot_version.clone().context(
                             "No Godot version specified and no configuration file found.",
                         )?,
+                        godot_asset_name: None,
                         godot_project_dir: working_dir.to_path_buf(),
                         run_args: vec![],
                         editor_args: vec![],
@@ -120,13 +121,18 @@ impl<D: DownloadClient> GodotRunner<D> {
                 .write()?;
         }
 
-        let executable_path =
-            ensure_installed(config, &project_spec.godot_version, download_client, false)
-                .await
-                .context(format!(
-                    "Failed to install Godot version {}",
-                    project_spec.godot_version
-                ))?;
+        let executable_path = ensure_installed(
+            config,
+            &project_spec.godot_version,
+            download_client,
+            false,
+            project_spec.godot_asset_name.as_deref(),
+        )
+        .await
+        .context(format!(
+            "Failed to install Godot version {}",
+            project_spec.godot_version
+        ))?;
 
         let mut command_chain = CommandChain::new();
 

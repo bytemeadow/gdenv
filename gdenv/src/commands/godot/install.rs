@@ -24,6 +24,12 @@ pub struct InstallCommand {
     #[arg(long, short)]
     pub force: bool,
 
+    /// Exact file name of the Godot release asset to download from
+    /// https://github.com/godotengine/godot-builds/releases, instead of the
+    /// one gdenv picks for your platform (e.g., Godot_v4.8-rc2_win64.exe.zip)
+    #[arg(long)]
+    pub asset_name: Option<String>,
+
     /// Install the latest stable release
     #[arg(long, conflicts_with_all = ["version", "latest_prerelease"])]
     pub latest: bool,
@@ -46,6 +52,7 @@ impl InstallCommand {
             &project_spec.godot_version,
             &github_client,
             self.force,
+            project_spec.godot_asset_name.as_deref(),
         )
         .await
         .context(format!(
@@ -96,6 +103,7 @@ impl InstallCommand {
         let spec_from_file = load_godot_project_spec(&working_dir, cargo_info_provider())?;
         Ok(ProjectSpecification {
             godot_version: version_override.unwrap_or(spec_from_file.godot_version),
+            godot_asset_name: self.asset_name.clone().or(spec_from_file.godot_asset_name),
             ..spec_from_file
         })
     }

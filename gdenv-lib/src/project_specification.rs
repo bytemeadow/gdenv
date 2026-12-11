@@ -37,6 +37,9 @@ pub struct ProjectSpecification {
     pub spec_file_path: Option<PathBuf>,
     /// Godot version to use when running the project.
     pub godot_version: GodotVersion,
+    /// Exact name of the Godot release asset to download, instead of the one
+    /// gdenv would choose for this platform.
+    pub godot_asset_name: Option<String>,
     /// Path to the Godot project directory.
     pub godot_project_dir: PathBuf,
     /// Additional arguments to pass to the Godot executable.
@@ -81,6 +84,14 @@ pub struct SpecGodot {
     /// # Whether to use the .NET version of Godot. Optional.
     /// #dotnet = false
     pub dotnet: Option<bool>,
+
+    /// # Exact file name of the Godot release asset to download from
+    /// # https://github.com/godotengine/godot-builds/releases, instead of the
+    /// # one gdenv picks for your platform. A workaround for when gdenv picks the
+    /// # wrong archive or finds none. Optional.
+    /// # Example: "Godot_v4.8-rc2_win64.exe.zip"
+    /// #asset_name = ""
+    pub asset_name: Option<String>,
 
     /// # Path to the Godot project directory. Optional. Example: "./godot"
     /// #project_dir = "."
@@ -272,6 +283,7 @@ pub fn load_godot_project_spec<P: CargoInfoProvider>(
                     &spec.godot.version,
                     spec.godot.dotnet.unwrap_or(false),
                 )?,
+                godot_asset_name: spec.godot.asset_name,
                 godot_project_dir: project_dir.clone(),
                 run_args: spec.godot.run_args.unwrap_or_default(),
                 editor_args: spec.godot.editor_args.unwrap_or_default(),
@@ -299,6 +311,7 @@ pub fn load_godot_project_spec<P: CargoInfoProvider>(
                 project_root_dir: dir_path,
                 spec_file_path: Some(file_path),
                 godot_version: GodotVersion::new(version, dotnet == "dotnet" || dotnet == "mono")?,
+                godot_asset_name: None,
                 godot_project_dir: PathBuf::from("."),
                 run_args: vec![],
                 editor_args: vec![],
@@ -410,6 +423,7 @@ mod tests {
 [godot]
 version = "4.6.0-stable"
 dotnet = true
+asset_name = "Godot_v4.6.0-stable_mono_win64.zip"
 project_dir = "./godot"
 run_args = ["arg1", "arg2"]
 editor_args = ["arg3", "arg4"]
@@ -450,6 +464,7 @@ path = "../local-project"
             project_root_dir: tmp_dir.path().to_path_buf(),
             spec_file_path: Some(version_file),
             godot_version: GodotVersion::new("4.6.0", true)?,
+            godot_asset_name: Some("Godot_v4.6.0-stable_mono_win64.zip".to_string()),
             godot_project_dir: PathBuf::from("./godot"),
             run_args: vec!["arg1".to_string(), "arg2".to_string()],
             editor_args: vec!["arg3".to_string(), "arg4".to_string()],

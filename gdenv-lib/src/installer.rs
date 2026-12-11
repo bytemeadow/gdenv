@@ -11,11 +11,16 @@ use tracing::instrument;
 use tracing_indicatif::span_ext::IndicatifSpanExt;
 
 /// Returns the path to the installed Godot executable.
+///
+/// `asset_name` can name the exact release asset to download instead of letting
+/// gdenv choose one. This is a workaround for releases where automatic selection
+/// picks the wrong archive or finds none.
 pub async fn ensure_installed<D: DownloadClient>(
     config: &Config,
     version: &GodotVersion,
     download_client: &D,
     force: bool,
+    asset_name: Option<&str>,
 ) -> Result<PathBuf> {
     if !force && list_installed(config)?.contains(version) {
         return get_executable_path(config, version);
@@ -30,7 +35,10 @@ pub async fn ensure_installed<D: DownloadClient>(
         .find(|r| r.version == *version)
         .ok_or_else(|| anyhow!("Godot Version '{}' not found in available releases. The cache may be out of date. Use `gdenv godot fetch` to find new releases.", version))?;
 
-    let asset = release.find_godot_asset(version.is_dotnet, &config.os, &config.arch)?;
+    let asset = match asset_name {
+        Some(name) => release.find_asset_by_name(name)?,
+        None => release.find_godot_asset(version.is_dotnet, &config.os, &config.arch)?,
+    };
 
     // 3. Download to cache
     let cache_path = config.cache_dir.join(&asset.name);
@@ -368,14 +376,35 @@ mod tests {
         let client = MockDownloadClient;
         let version = GodotVersion::new("4.2.1", false)?;
         assert_eq!(list_installed(&config)?.len(), 0);
-        ensure_installed(&config, &version, &client, false).await?;
+        ensure_installed(&config, &version, &client, false, None).await?;
         assert_eq!(list_installed(&config)?.len(), 1);
-        ensure_installed(&config, &version, &client, false).await?;
+        ensure_installed(&config, &version, &client, false, None).await?;
         assert_eq!(list_installed(&config)?.len(), 1);
         set_active_version(&config, &version)?;
         assert!(get_active_version(&config)?.is_some());
         get_executable_path(&config, &version)?;
         uninstall_version(&config, &version)?;
+        assert_eq!(list_installed(&config)?.len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_unknown_asset_name_override_is_an_error() -> Result<()> {
+        let tmp_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
+        let config = Config::setup(Some(tmp_dir.path()))?;
+        let version = GodotVersion::new("4.2.1", false)?;
+
+        let error = ensure_installed(
+            &config,
+            &version,
+            &MockDownloadClient,
+            false,
+            Some("Godot_v4.2.1-stable_no_such_platform.zip"),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("no asset named"));
         assert_eq!(list_installed(&config)?.len(), 0);
         Ok(())
     }

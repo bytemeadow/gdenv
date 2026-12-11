@@ -93,6 +93,26 @@ impl GitHubRelease {
         );
     }
 
+    /// Find an asset by its exact file name. Used when the `asset_name` option is set.
+    pub fn find_asset_by_name(&self, name: &str) -> Result<&GitHubAsset> {
+        self.assets
+            .iter()
+            .find(|asset| asset.name == name)
+            .with_context(|| {
+                let archives = self
+                    .assets
+                    .iter()
+                    .filter(|asset| asset.name.ends_with(".zip"))
+                    .map(|asset| asset.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n  ");
+                format!(
+                    "Godot {} has no asset named '{name}'. Available archives:\n  {archives}",
+                    self.version
+                )
+            })
+    }
+
     fn from_json_struct(json: &GitHubReleaseJson) -> Result<Self> {
         let version =
             GodotVersion::new(&json.tag_name, false).context("Failed to parse Godot version")?;
@@ -453,6 +473,37 @@ mod tests {
         assert!(dotnet_asset.is_ok());
         let dotnet_asset = dotnet_asset?;
         assert!(dotnet_asset.name.to_lowercase().contains("mono"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_asset_by_name() -> Result<()> {
+        let asset = |name: &str| GitHubAssetJson {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.com/{name}"),
+            size: 1000,
+        };
+        let release = GitHubRelease::from_json_struct(&GitHubReleaseJson {
+            tag_name: "4.8-rc2".to_string(),
+            assets: vec![
+                asset("Godot_v4.8-rc2_win64.exe.zip"),
+                asset("Godot_v4.8-rc2_win64.exe.debugsymbols.zip"),
+                asset("Godot_v4.8-rc2_export_templates.tpz"),
+            ],
+        })?;
+
+        // Any asset can be requested by name, even ones automatic selection never picks.
+        let asset = release.find_asset_by_name("Godot_v4.8-rc2_win64.exe.debugsymbols.zip")?;
+        assert_eq!(asset.name, "Godot_v4.8-rc2_win64.exe.debugsymbols.zip");
+
+        // A near miss is an error that lists the archives to choose from.
+        let error = release
+            .find_asset_by_name("Godot_v4.8-rc2_win64.zip")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no asset named 'Godot_v4.8-rc2_win64.zip'"));
+        assert!(error.contains("Godot_v4.8-rc2_win64.exe.zip"));
+        assert!(!error.contains("export_templates"));
         Ok(())
     }
 
