@@ -415,6 +415,20 @@ mod tests {
     use crate::godot_version::GodotVersion;
     use anyhow::bail;
 
+    /// `gdenv_schema.toml` is checked in so the options can be read on GitHub.
+    #[test]
+    fn test_schema_file_matches_the_generated_documentation() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gdenv_schema.toml");
+        let normalize = |text: &str| text.replace("\r\n", "\n").trim_end().to_string();
+
+        assert_eq!(
+            normalize(&fs::read_to_string(path)?),
+            normalize(&spec_documentation()?),
+            "gdenv_schema.toml is out of date. Regenerate it with `gdenv schema`."
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_gdenv_toml_project_spec_full() -> Result<()> {
         let tmp_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
