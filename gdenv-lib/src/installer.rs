@@ -10,7 +10,20 @@ use std::path::{Path, PathBuf};
 use tracing::instrument;
 use tracing_indicatif::span_ext::IndicatifSpanExt;
 
-/// Returns the path to the installed Godot executable.
+/// Error returned when a Godot version has no executable to run.
+/// Used to distinguish errors that can be fixed by re-installing Godot.
+#[derive(Debug, thiserror::Error)]
+enum NoExecutable {
+    #[error("Godot {0} is not installed")]
+    NotInstalled(GodotVersion),
+    #[error("Could not find Godot executable in installation")]
+    Missing,
+}
+
+/// Returns the path to the installed Godot executable. Installs Godot first if:
+/// - it isn't installed
+/// - its executable is missing
+/// - `force` is set
 ///
 /// `asset_name` can name the exact release asset to download instead of letting
 /// gdenv choose one. This is a workaround for releases where automatic selection
@@ -22,8 +35,12 @@ pub async fn ensure_installed<D: DownloadClient>(
     force: bool,
     asset_name: Option<&str>,
 ) -> Result<PathBuf> {
-    if !force && list_installed(config)?.contains(version) {
-        return get_executable_path(config, version);
+    if !force {
+        match get_executable_path(config, version) {
+            Ok(executable) => return Ok(executable),
+            Err(error) if !error.is::<NoExecutable>() => return Err(error),
+            Err(_) => {}
+        }
     }
 
     // 1. Fetch releases
@@ -33,7 +50,13 @@ pub async fn ensure_installed<D: DownloadClient>(
     let release = releases
         .iter()
         .find(|r| r.version == *version)
-        .ok_or_else(|| anyhow!("Godot Version '{}' not found in available releases. The cache may be out of date. Use `gdenv godot fetch` to find new releases.", version))?;
+        .ok_or_else(|| {
+            anyhow!(
+                "Godot Version '{version}' not found in available releases. \
+                 The cache may be out of date. \
+                 Use `gdenv godot fetch` to find new releases."
+            )
+        })?;
 
     let asset = match asset_name {
         Some(name) => release.find_asset_by_name(name)?,
@@ -68,6 +91,7 @@ pub async fn install_version_from_archive(
 
     // Remove the existing installation if it exists
     if install_path.exists() {
+        tracing::warn!("Reinstalling Godot {version}, replacing the existing installation");
         fs::remove_dir_all(&install_path)?;
     }
 
@@ -75,13 +99,18 @@ pub async fn install_version_from_archive(
     fs::create_dir_all(&install_path)?;
 
     tracing::debug!("Extracting archive...");
-    extract_zip(archive_path, &install_path)?;
+    extract_zip(archive_path, &install_path)
+        .and_then(|()| {
+            // Make the Godot executable... executable (Unix only)
+            #[cfg(unix)]
+            make_executable(&install_path)?;
 
-    // Make the Godot executable... executable (Unix only)
-    #[cfg(unix)]
-    make_executable(&install_path)?;
-
-    find_godot_executable(&install_path, version, &config.os, &config.arch)
+            find_godot_executable(&install_path, version, &config.os, &config.arch)
+        })
+        // Don't leave a half-made installation behind: it would count as installed.
+        .inspect_err(|_| {
+            let _ = fs::remove_dir_all(&install_path);
+        })
 }
 
 fn extract_zip(archive_path: &Path, destination: &Path) -> Result<()> {
@@ -197,7 +226,7 @@ fn find_godot_executable(
     let expected_path = extracted_godot_executable_path(version, os, arch);
     let expected_exe = install_path.join(&expected_path);
 
-    if expected_exe.exists() && expected_exe.is_file() {
+    if expected_exe.try_exists()? && expected_exe.is_file() {
         return Ok(expected_exe);
     }
 
@@ -205,7 +234,7 @@ fn find_godot_executable(
     {
         // On macOS, the executable is inside Godot.app/Contents/MacOS/Godot
         let godot_app_exe = install_path.join("Godot.app/Contents/MacOS/Godot");
-        if godot_app_exe.exists() {
+        if godot_app_exe.try_exists()? {
             return Ok(godot_app_exe);
         }
     }
@@ -246,7 +275,7 @@ fn find_godot_executable(
         }
     }
 
-    bail!("Could not find Godot executable in installation")
+    Err(NoExecutable::Missing.into())
 }
 
 pub fn get_active_version(config: &Config) -> Result<Option<GodotVersion>> {
@@ -306,8 +335,8 @@ pub fn get_executable_path(config: &Config, version: &GodotVersion) -> Result<Pa
         .installations_dir
         .join(godot_installation_name(version));
 
-    if !install_path.exists() {
-        bail!("Godot {} is not installed", version);
+    if !install_path.try_exists()? {
+        bail!(NoExecutable::NotInstalled(version.clone()));
     }
 
     find_godot_executable(&install_path, version, &config.os, &config.arch)
@@ -367,12 +396,7 @@ mod tests {
     #[tokio::test]
     async fn test_installation_lifecycle() -> Result<()> {
         let tmp_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
-        let config = Config::setup(Some(tmp_dir.path()))?;
-        let config = Config {
-            os: "linux".to_string(),
-            arch: "x86_64".to_string(),
-            ..config
-        };
+        let config = MockDownloadClient::config(tmp_dir.path())?;
         let client = MockDownloadClient;
         let version = GodotVersion::new("4.2.1", false)?;
         assert_eq!(list_installed(&config)?.len(), 0);
@@ -384,6 +408,63 @@ mod tests {
         assert!(get_active_version(&config)?.is_some());
         get_executable_path(&config, &version)?;
         uninstall_version(&config, &version)?;
+        assert_eq!(list_installed(&config)?.len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_broken_installation_is_reinstalled() -> Result<()> {
+        let tmp_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
+        let config = MockDownloadClient::config(tmp_dir.path())?;
+        let version = GodotVersion::new("4.2.1", false)?;
+        let executable =
+            ensure_installed(&config, &version, &MockDownloadClient, false, None).await?;
+
+        fs::remove_file(&executable)?;
+        let reinstalled =
+            ensure_installed(&config, &version, &MockDownloadClient, false, None).await?;
+
+        assert!(reinstalled.is_file());
+        Ok(())
+    }
+
+    /// Errors other than a missing executable are returned, not fixed by
+    /// reinstalling. A file in place of the installation directory makes the
+    /// lookup fail with "not a directory" on Unix; Windows treats it as missing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_lookup_error_does_not_reinstall() -> Result<()> {
+        let tmp_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
+        let config = MockDownloadClient::config(tmp_dir.path())?;
+        let version = GodotVersion::new("4.2.1", false)?;
+        let install_path = config
+            .installations_dir
+            .join(godot_installation_name(&version));
+        fs::write(&install_path, "")?;
+
+        let result = ensure_installed(&config, &version, &MockDownloadClient, false, None).await;
+
+        assert!(result.is_err());
+        assert!(install_path.is_file());
+        // A reinstall would have downloaded the archive first.
+        assert_eq!(fs::read_dir(&config.cache_dir)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_failed_extraction_leaves_no_installation() -> Result<()> {
+        let tmp_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
+        let config = Config::setup(Some(tmp_dir.path()))?;
+        let version = GodotVersion::new("4.2.1", false)?;
+        let archive = tmp_dir.path().join("no_executable.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive)?);
+        zip.start_file("readme.txt", zip::write::SimpleFileOptions::default())?;
+        zip.finish()?;
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let result = runtime.block_on(install_version_from_archive(&config, &version, &archive));
+
+        assert!(result.is_err());
         assert_eq!(list_installed(&config)?.len(), 0);
         Ok(())
     }

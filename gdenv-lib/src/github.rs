@@ -178,29 +178,25 @@ impl DownloadClient for GitHubClient {
         current_span.pb_set_message(&format!("Downloading {}...", asset.name));
         current_span.pb_set_finish_message(&format!("Downloading {}... Complete!", asset.name));
 
-        let response = self.client.get(&asset.browser_download_url).send().await?;
+        let mut response = self.client.get(&asset.browser_download_url).send().await?;
 
         if !response.status().is_success() {
             bail!("Download failed: {}", response.status());
         }
 
-        // Create the file
-        let mut file = tokio::fs::File::create(path).await?;
-        let mut downloaded = 0u64;
-        let mut stream = response.bytes_stream();
+        // The download goes to `<path>.part`, which is moved into place once complete.
+        let part_file_path = path.with_added_extension("part");
+        let mut file = tokio::fs::File::create(&part_file_path).await?;
+        let part_file = tempfile::TempPath::try_from_path(part_file_path)?;
 
-        use futures_util::StreamExt;
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
+        while let Some(chunk) = response.chunk().await? {
             file.write_all(&chunk).await?;
-            downloaded += chunk.len() as u64;
-
-            // Update the span field so a subscriber can see progress
-            tracing::Span::current().pb_set_position(downloaded);
+            current_span.pb_inc(chunk.len() as u64);
         }
 
         file.flush().await?;
+        drop(file);
+        part_file.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
 }
@@ -399,8 +395,28 @@ impl PartialOrd for GitHubRelease {
 
 #[cfg(test)]
 mod tests {
+    use super::test_helpers::*;
     use super::*;
     use anyhow::Result;
+
+    #[tokio::test]
+    async fn test_finished_download_is_saved_under_the_asset_name() -> Result<()> {
+        let (result, output_dir) =
+            download_from("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfull").await?;
+        result?;
+        assert_eq!(file_names(output_dir.path())?, ["asset.zip"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_interrupted_download_leaves_no_file() -> Result<()> {
+        // Promises more bytes than it sends.
+        let (result, output_dir) =
+            download_from("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial").await?;
+        assert!(result.is_err());
+        assert!(file_names(output_dir.path())?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn test_find_godot_asset() -> Result<()> {
@@ -604,6 +620,8 @@ mod tests {
 mod test_helpers {
     use super::*;
     use regex::Regex;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     pub const FIXTURE: &str = include_str!("test_helpers/release_assets.txt");
 
@@ -768,6 +786,37 @@ mod test_helpers {
 {body}",
             "release", "standard"
         );
+    }
+
+    /// Downloads from a local server that answers once with `response` and
+    /// hangs up, into an empty directory.
+    pub async fn download_from(response: &'static str) -> Result<(Result<()>, tempfile::TempDir)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let asset = GitHubAsset {
+            name: "asset.zip".to_string(),
+            browser_download_url: format!("http://{}/asset.zip", listener.local_addr()?),
+            size: 100,
+        };
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            let _ = stream.read(&mut [0; 1024])?;
+            stream.write_all(response.as_bytes())
+        });
+
+        let data_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
+        let client = GitHubClient::new(Config::setup(Some(data_dir.path()))?);
+        let output_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
+        let result = client
+            .download_asset(&asset, &output_dir.path().join(&asset.name))
+            .await;
+        server.join().expect("server thread panicked")?;
+        Ok((result, output_dir))
+    }
+
+    pub fn file_names(dir: &Path) -> Result<Vec<String>> {
+        std::fs::read_dir(dir)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect()
     }
 }
 

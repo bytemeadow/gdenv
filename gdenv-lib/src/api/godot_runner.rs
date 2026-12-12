@@ -281,7 +281,7 @@ mod test_helpers {
         copy_dir_all("test-data/godot_runner_mock_project", &project_dir)
             .context("Failed to copy test data")?;
 
-        let config = Config::setup(Some(&data_dir))?;
+        let config = MockDownloadClient::config(&data_dir)?;
         let runner = GodotRunner::default()
             .config(Some(config.clone()))
             .download_client(Some(MockDownloadClient));
