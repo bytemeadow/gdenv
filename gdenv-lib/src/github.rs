@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::download_client::DownloadClient;
-use crate::godot::editor_platform_tokens;
+use crate::godot::{ASSET_NAME_PREFIX, editor_platform_tokens};
 use crate::godot_version::GodotVersion;
 use crate::logging::{progress_bar_style, spinner_style};
 use anyhow::{Context, Result, bail};
@@ -61,7 +61,7 @@ impl GitHubRelease {
         // Tokens are in order of preference, so try them one at a time.
         for token in editor_platform_tokens(os, arch) {
             let shape = Regex::new(&format!(
-                r"(?i)^Godot_v[^_]+(?:_stable)?_(mono_)?(?:{token})(?:\.exe)?(-\w+)?\.zip$"
+                r"(?i)^{ASSET_NAME_PREFIX}(?:{token})(?:\.exe)?(?P<hotfix>-\w+)?\.zip$"
             ))
             .context("Invalid editor asset pattern")?;
 
@@ -71,7 +71,8 @@ impl GitHubRelease {
                 .iter()
                 .filter_map(|asset| {
                     let parts = shape.captures(&asset.name)?;
-                    (parts.get(1).is_some() == is_dotnet).then_some((asset, parts.get(2).is_some()))
+                    (parts.name("mono").is_some() == is_dotnet)
+                        .then_some((asset, parts.name("hotfix").is_some()))
                 })
                 .collect();
 

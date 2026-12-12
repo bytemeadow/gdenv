@@ -2,6 +2,10 @@
 
 use crate::godot_version::GodotVersion;
 
+/// The start of an editor archive name, `Godot_v<version>[_stable]_[mono_]`,
+/// with the version and the `mono_` marker captured by name.
+pub const ASSET_NAME_PREFIX: &str = r"Godot_v(?P<version>[^_]+)(?:_stable)?_(?P<mono>mono_)?";
+
 /// Get the platform suffix for the current OS and architecture
 pub fn platform_suffix(os: &str, arch: &str) -> &'static str {
     match (os, arch) {
