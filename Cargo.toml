@@ -34,6 +34,8 @@ tokio = { version = "1.54", features = ["full"] }
 reqwest = { version = "0.13", features = ["json", "stream"] }
 # Only here to enable `prebuilt-nasm`: on x86-64 Windows aws-lc-sys needs NASM
 # to build, and this uses its bundled objects instead so nothing must be installed.
+# That applies even when NASM is installed; set AWS_LC_SYS_PREBUILT_NASM=0 to
+# assemble from source instead.
 aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
 futures-util = "0.3"
 
