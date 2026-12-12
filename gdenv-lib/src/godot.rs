@@ -1,10 +1,53 @@
 //! Utility functions for working with downloaded Godot releases.
 
 use crate::godot_version::GodotVersion;
+use anyhow::{Context, Result};
+use once_cell::sync::Lazy;
+use regex::Regex;
 
 /// The start of an editor archive name, `Godot_v<version>[_stable]_[mono_]`,
 /// with the version and the `mono_` marker captured by name.
 pub const ASSET_NAME_PREFIX: &str = r"Godot_v(?P<version>[^_]+)(?:_stable)?_(?P<mono>mono_)?";
+
+static ASSET_NAME_PREFIX_REGEX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(&format!("^{ASSET_NAME_PREFIX}")).unwrap());
+
+/// Declares what to install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GodotSelector {
+    /// A version: gdenv chooses the asset for the platform
+    Version(GodotVersion),
+    /// An exact release asset: The version is derived from the asset name.
+    Asset { name: String, version: GodotVersion },
+}
+
+impl GodotSelector {
+    /// Selects an exact release asset such as `Godot_v4.6.0-stable_mono_win64.zip`,
+    /// taking the version, and whether it is .NET, from its name.
+    pub fn from_asset_name(name: &str) -> Result<Self> {
+        let parts = ASSET_NAME_PREFIX_REGEX
+            .captures(name)
+            .with_context(|| format!("Can't read a Godot version from asset name '{name}'"))?;
+        let version = GodotVersion::new(&parts["version"], parts.name("mono").is_some())?;
+        Ok(Self::Asset {
+            name: name.to_string(),
+            version,
+        })
+    }
+
+    pub fn version(&self) -> &GodotVersion {
+        match self {
+            Self::Version(version) | Self::Asset { version, .. } => version,
+        }
+    }
+
+    pub fn asset_name(&self) -> Option<&str> {
+        match self {
+            Self::Version(_) => None,
+            Self::Asset { name, .. } => Some(name),
+        }
+    }
+}
 
 /// Get the platform suffix for the current OS and architecture
 pub fn platform_suffix(os: &str, arch: &str) -> &'static str {
@@ -121,6 +164,28 @@ pub fn godot_archive_name(version: &GodotVersion) -> String {
 mod tests {
     use super::*;
     use anyhow::Result;
+
+    #[test]
+    fn test_selector_from_asset_name() -> Result<()> {
+        let cases = [
+            ("Godot_v4.6.0-stable_win64.exe.zip", "4.6.0", false),
+            ("Godot_v4.6.0-stable_mono_win64.zip", "4.6.0", true),
+            ("Godot_v4.8-rc2_linux.x86_64.zip", "4.8-rc2", false),
+            ("Godot_v4.8-rc2_mono_linux_x86_64.zip", "4.8-rc2", true),
+            ("Godot_v3.5.3-stable_osx.universal.zip", "3.5.3", false),
+        ];
+        for (asset, version, is_dotnet) in cases {
+            let selector = GodotSelector::from_asset_name(asset)?;
+            assert_eq!(
+                selector.version(),
+                &GodotVersion::new(version, is_dotnet)?,
+                "{asset}"
+            );
+            assert_eq!(selector.asset_name(), Some(asset));
+        }
+        assert!(GodotSelector::from_asset_name("not-a-godot-asset.zip").is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_archive_names() -> Result<()> {
