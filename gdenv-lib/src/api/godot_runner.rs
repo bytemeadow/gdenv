@@ -5,6 +5,7 @@ use crate::command_runner::{Command, CommandChain};
 use crate::config::Config;
 use crate::download_client::DownloadClient;
 use crate::github::GitHubClient;
+use crate::godot::GodotSelector;
 use crate::godot_version::GodotVersion;
 use crate::installer::ensure_installed;
 use crate::path_extension::PathExt;
@@ -69,10 +70,11 @@ impl<D: DownloadClient> GodotRunner<D> {
                     ProjectSpecError::NotFound => Ok(ProjectSpecification {
                         project_root_dir: working_dir.to_path_buf(),
                         spec_file_path: None,
-                        godot_version: self.godot_version.clone().context(
-                            "No Godot version specified and no configuration file found.",
-                        )?,
-                        godot_asset_name: None,
+                        godot_selector: GodotSelector::Version(
+                            self.godot_version.clone().context(
+                                "No Godot version specified and no configuration file found.",
+                            )?,
+                        ),
                         godot_project_dir: working_dir.to_path_buf(),
                         run_args: vec![],
                         editor_args: vec![],
@@ -94,10 +96,11 @@ impl<D: DownloadClient> GodotRunner<D> {
 
         let project_spec = ProjectSpecification {
             spec_file_path: spec_from_file.spec_file_path.clone(),
-            godot_version: self
+            godot_selector: self
                 .godot_version
                 .clone()
-                .unwrap_or(spec_from_file.godot_version),
+                .map(GodotSelector::Version)
+                .unwrap_or(spec_from_file.godot_selector),
             run_args: self
                 .godot_cli_arguments
                 .clone()
@@ -121,18 +124,13 @@ impl<D: DownloadClient> GodotRunner<D> {
                 .write()?;
         }
 
-        let executable_path = ensure_installed(
-            config,
-            &project_spec.godot_version,
-            download_client,
-            false,
-            project_spec.godot_asset_name.as_deref(),
-        )
-        .await
-        .context(format!(
-            "Failed to install Godot version {}",
-            project_spec.godot_version
-        ))?;
+        let executable_path =
+            ensure_installed(config, &project_spec.godot_selector, download_client, false)
+                .await
+                .context(format!(
+                    "Failed to install Godot version {}",
+                    project_spec.godot_selector.version()
+                ))?;
 
         let mut command_chain = CommandChain::new();
 

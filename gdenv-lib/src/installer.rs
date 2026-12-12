@@ -1,7 +1,7 @@
 //! Godot installation and file management.
 
 use crate::download_client::DownloadClient;
-use crate::godot::{extracted_godot_executable_path, godot_installation_name};
+use crate::godot::{GodotSelector, extracted_godot_executable_path, godot_installation_name};
 use crate::logging::spinner_style;
 use crate::{config::Config, godot_version::GodotVersion};
 use anyhow::{Result, anyhow, bail};
@@ -24,17 +24,13 @@ enum NoExecutable {
 /// - it isn't installed
 /// - its executable is missing
 /// - `force` is set
-///
-/// `asset_name` can name the exact release asset to download instead of letting
-/// gdenv choose one. This is a workaround for releases where automatic selection
-/// picks the wrong archive or finds none.
 pub async fn ensure_installed<D: DownloadClient>(
     config: &Config,
-    version: &GodotVersion,
+    godot: &GodotSelector,
     download_client: &D,
     force: bool,
-    asset_name: Option<&str>,
 ) -> Result<PathBuf> {
+    let version = godot.version();
     if !force {
         match get_executable_path(config, version) {
             Ok(executable) => return Ok(executable),
@@ -58,7 +54,7 @@ pub async fn ensure_installed<D: DownloadClient>(
             )
         })?;
 
-    let asset = match asset_name {
+    let asset = match godot.asset_name() {
         Some(name) => release.find_asset_by_name(name)?,
         None => release.find_godot_asset(version.is_dotnet, &config.os, &config.arch)?,
     };
@@ -399,10 +395,11 @@ mod tests {
         let config = MockDownloadClient::config(tmp_dir.path())?;
         let client = MockDownloadClient;
         let version = GodotVersion::new("4.2.1", false)?;
+        let godot = GodotSelector::Version(version.clone());
         assert_eq!(list_installed(&config)?.len(), 0);
-        ensure_installed(&config, &version, &client, false, None).await?;
+        ensure_installed(&config, &godot, &client, false).await?;
         assert_eq!(list_installed(&config)?.len(), 1);
-        ensure_installed(&config, &version, &client, false, None).await?;
+        ensure_installed(&config, &godot, &client, false).await?;
         assert_eq!(list_installed(&config)?.len(), 1);
         set_active_version(&config, &version)?;
         assert!(get_active_version(&config)?.is_some());
@@ -416,13 +413,11 @@ mod tests {
     async fn test_broken_installation_is_reinstalled() -> Result<()> {
         let tmp_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
         let config = MockDownloadClient::config(tmp_dir.path())?;
-        let version = GodotVersion::new("4.2.1", false)?;
-        let executable =
-            ensure_installed(&config, &version, &MockDownloadClient, false, None).await?;
+        let godot = GodotSelector::Version(GodotVersion::new("4.2.1", false)?);
+        let executable = ensure_installed(&config, &godot, &MockDownloadClient, false).await?;
 
         fs::remove_file(&executable)?;
-        let reinstalled =
-            ensure_installed(&config, &version, &MockDownloadClient, false, None).await?;
+        let reinstalled = ensure_installed(&config, &godot, &MockDownloadClient, false).await?;
 
         assert!(reinstalled.is_file());
         Ok(())
@@ -442,12 +437,43 @@ mod tests {
             .join(godot_installation_name(&version));
         fs::write(&install_path, "")?;
 
-        let result = ensure_installed(&config, &version, &MockDownloadClient, false, None).await;
+        let godot = GodotSelector::Version(version);
+        let result = ensure_installed(&config, &godot, &MockDownloadClient, false).await;
 
         assert!(result.is_err());
         assert!(install_path.is_file());
         // A reinstall would have downloaded the archive first.
         assert_eq!(fs::read_dir(&config.cache_dir)?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_existing_installation_is_reused_unless_forced() -> Result<()> {
+        let tmp_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
+        let config = MockDownloadClient::config(tmp_dir.path())?;
+        let godot = GodotSelector::Version(GodotVersion::new("4.2.1", false)?);
+        let executable = ensure_installed(&config, &godot, &MockDownloadClient, false).await?;
+        let marker = executable.parent().unwrap().join("marker");
+        fs::write(&marker, "")?;
+
+        ensure_installed(&config, &godot, &MockDownloadClient, false).await?;
+        assert!(marker.exists());
+        ensure_installed(&config, &godot, &MockDownloadClient, true).await?;
+        assert!(!marker.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_asset_name_selects_the_downloaded_archive() -> Result<()> {
+        let tmp_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
+        let config = MockDownloadClient::config(tmp_dir.path())?;
+        let asset = "Godot_v4.2.1-stable_linux.x86_64.zip";
+        let godot = GodotSelector::from_asset_name(asset)?;
+
+        ensure_installed(&config, &godot, &MockDownloadClient, false).await?;
+
+        assert!(config.cache_dir.join(asset).is_file());
+        assert!(list_installed(&config)?.contains(godot.version()));
         Ok(())
     }
 
@@ -472,18 +498,12 @@ mod tests {
     #[tokio::test]
     async fn test_unknown_asset_name_override_is_an_error() -> Result<()> {
         let tmp_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
-        let config = Config::setup(Some(tmp_dir.path()))?;
-        let version = GodotVersion::new("4.2.1", false)?;
+        let config = MockDownloadClient::config(tmp_dir.path())?;
+        let godot = GodotSelector::from_asset_name("Godot_v4.2.1-stable_no_such_platform.zip")?;
 
-        let error = ensure_installed(
-            &config,
-            &version,
-            &MockDownloadClient,
-            false,
-            Some("Godot_v4.2.1-stable_no_such_platform.zip"),
-        )
-        .await
-        .unwrap_err();
+        let error = ensure_installed(&config, &godot, &MockDownloadClient, false)
+            .await
+            .unwrap_err();
 
         assert!(error.to_string().contains("no asset named"));
         assert_eq!(list_installed(&config)?.len(), 0);

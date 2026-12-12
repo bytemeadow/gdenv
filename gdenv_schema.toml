@@ -7,17 +7,17 @@
 [godot]
 
 # Godot version to use when running the project.
-# Required.
+# Required, unless `asset_name` is given.
 version = "4.6.0-stable"
 
 # Whether to use the .NET version of Godot. Optional.
 #dotnet = false
 
-# Exact file name of the Godot release asset to download from
-# https://github.com/godotengine/godot-builds/releases, instead of the
-# one gdenv picks for your platform. A workaround for when gdenv picks the
-# wrong archive or finds none. Optional.
-# Example: "Godot_v4.8-rc2_win64.exe.zip"
+# Override the asset file and Godot version gdenv would have picked for your platform.
+# See for asset names: https://github.com/godotengine/godot-builds/releases.
+# A workaround for when gdenv picks the wrong archive or finds none.
+# Conflicts with `version` and `dotnet`.
+# Example: Godot_v4.8-rc2_win64.exe.zip
 #asset_name = ""
 
 # Path to the Godot project directory. Optional. Example: "./godot"
