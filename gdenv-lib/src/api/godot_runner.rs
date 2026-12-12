@@ -374,4 +374,33 @@ mod tests {
         )?;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_editor_mode_adds_editor_flag() -> Result<()> {
+        let (_tmp_dir, project_dir, _godot_project_dir, _config, runner) = initialize_project()?;
+        let command_chain = runner.editor(true).build_at(&project_dir).await?;
+        assert_eq!(
+            command_chain.commands().last().unwrap().args,
+            vec!["--path", ".", "--editor"]
+        );
+        Ok(())
+    }
+
+    /// CLI arguments replace `run_args` in run mode and `editor_args` in editor mode.
+    #[tokio::test]
+    async fn test_cli_arguments_follow_the_mode() -> Result<()> {
+        let (_tmp_dir, project_dir, _godot_project_dir, _config, runner) = initialize_project()?;
+        let runner = runner.godot_cli_arguments(Some(vec!["--verbose".to_string()]));
+        let run_chain = runner.build_at(&project_dir).await?;
+        assert_eq!(
+            run_chain.commands().last().unwrap().args,
+            vec!["--path", ".", "--verbose"]
+        );
+        let editor_chain = runner.editor(true).build_at(&project_dir).await?;
+        assert_eq!(
+            editor_chain.commands().last().unwrap().args,
+            vec!["--path", ".", "--editor", "--verbose"]
+        );
+        Ok(())
+    }
 }
