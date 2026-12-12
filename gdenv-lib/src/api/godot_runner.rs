@@ -154,20 +154,18 @@ impl<D: DownloadClient> GodotRunner<D> {
             });
         }
 
+        let extra_args = if self.editor {
+            &project_spec.editor_args
+        } else {
+            &project_spec.run_args
+        };
         command_chain.append(Command {
             executable: executable_path,
             working_dir: project_spec.godot_project_dir.clone(),
             args: ["--path".to_string(), ".".to_string()]
                 .into_iter()
                 .chain(self.editor.then(|| "--editor".to_string()))
-                .chain(
-                    if self.editor {
-                        project_spec.editor_args.iter().cloned()
-                    } else {
-                        project_spec.run_args.iter().cloned()
-                    }
-                    .collect::<Vec<_>>(),
-                )
+                .chain(extra_args.iter().cloned())
                 .collect(),
             failure_message: None,
         });
