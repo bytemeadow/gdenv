@@ -233,7 +233,7 @@ impl GodotRunner<GitHubClient> {
 }
 
 #[cfg(test)]
-mod tests {
+mod test_helpers {
     use super::*;
     use crate::installer::get_executable_path;
     use crate::test_helpers::mock_download_client::MockDownloadClient;
@@ -242,37 +242,7 @@ mod tests {
     use std::path::Path;
     use tempfile::TempDir;
 
-    #[tokio::test]
-    async fn test_create_from_project_root() -> Result<()> {
-        let (tmp_dir, project_dir, godot_project_dir, config, runner) = initialize_project()?;
-        let command_chain = runner.build_at(&project_dir).await?;
-        verify_project(
-            tmp_dir,
-            project_dir,
-            godot_project_dir,
-            &config,
-            command_chain,
-        )?;
-        Ok(())
-    }
-
-    /// Verify that running gdenv from a subdirectory within a gdenv.toml project uses
-    /// gdenv.toml's location as the working directory.
-    #[tokio::test]
-    async fn test_create_from_sub_directory() -> Result<()> {
-        let (tmp_dir, project_dir, godot_project_dir, config, runner) = initialize_project()?;
-        let command_chain = runner.build_at(&godot_project_dir).await?;
-        verify_project(
-            tmp_dir,
-            project_dir,
-            godot_project_dir,
-            &config,
-            command_chain,
-        )?;
-        Ok(())
-    }
-
-    fn initialize_project() -> Result<(
+    pub fn initialize_project() -> Result<(
         TempDir,
         PathBuf,
         PathBuf,
@@ -294,7 +264,7 @@ mod tests {
         Ok((tmp_dir, project_dir, godot_project_dir, config, runner))
     }
 
-    fn verify_project(
+    pub fn verify_project(
         _tmp_dir: TempDir,
         _project_dir: PathBuf,
         godot_project_dir: PathBuf,
@@ -331,7 +301,7 @@ mod tests {
         Ok(())
     }
 
-    fn copy_dir_all(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
+    pub fn copy_dir_all(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
         fs::create_dir_all(&dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
@@ -342,6 +312,42 @@ mod tests {
                 fs::copy(entry.path(), dst.as_ref().join(entry.file_name()))?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_helpers::*;
+    use anyhow::Result;
+
+    #[tokio::test]
+    async fn test_create_from_project_root() -> Result<()> {
+        let (tmp_dir, project_dir, godot_project_dir, config, runner) = initialize_project()?;
+        let command_chain = runner.build_at(&project_dir).await?;
+        verify_project(
+            tmp_dir,
+            project_dir,
+            godot_project_dir,
+            &config,
+            command_chain,
+        )?;
+        Ok(())
+    }
+
+    /// Verify that running gdenv from a subdirectory within a gdenv.toml project uses
+    /// gdenv.toml's location as the working directory.
+    #[tokio::test]
+    async fn test_create_from_sub_directory() -> Result<()> {
+        let (tmp_dir, project_dir, godot_project_dir, config, runner) = initialize_project()?;
+        let command_chain = runner.build_at(&godot_project_dir).await?;
+        verify_project(
+            tmp_dir,
+            project_dir,
+            godot_project_dir,
+            &config,
+            command_chain,
+        )?;
         Ok(())
     }
 }
