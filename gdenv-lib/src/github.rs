@@ -476,20 +476,23 @@ mod tests {
             assets,
         })?;
 
-        // Test finding regular asset
-        let asset = release.find_godot_asset(false, std::env::consts::OS, std::env::consts::ARCH);
-        assert!(asset.is_ok());
-        let asset = asset?;
-        assert!(asset.name.to_lowercase().contains("godot"));
-        assert!(!asset.name.to_lowercase().contains("mono"));
-        assert!(!asset.name.to_lowercase().contains("debugsymbols"));
+        // Fixed platforms rather than the host's: the assets above cover only these,
+        // so the test would fail on, e.g., an aarch64 Linux CI runner.
+        for (os, arch) in [
+            ("linux", "x86_64"),
+            ("windows", "x86_64"),
+            ("macos", "aarch64"),
+        ] {
+            // Test finding regular asset
+            let asset = release.find_godot_asset(false, os, arch)?;
+            assert!(asset.name.to_lowercase().contains("godot"));
+            assert!(!asset.name.to_lowercase().contains("mono"));
+            assert!(!asset.name.to_lowercase().contains("debugsymbols"));
 
-        // Test finding .NET asset
-        let dotnet_asset =
-            release.find_godot_asset(true, std::env::consts::OS, std::env::consts::ARCH);
-        assert!(dotnet_asset.is_ok());
-        let dotnet_asset = dotnet_asset?;
-        assert!(dotnet_asset.name.to_lowercase().contains("mono"));
+            // Test finding .NET asset
+            let dotnet_asset = release.find_godot_asset(true, os, arch)?;
+            assert!(dotnet_asset.name.to_lowercase().contains("mono"));
+        }
         Ok(())
     }
 

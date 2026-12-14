@@ -442,8 +442,12 @@ mod tests {
 
         assert!(result.is_err());
         assert!(install_path.is_file());
-        // A reinstall would have downloaded the archive first.
-        assert_eq!(fs::read_dir(&config.cache_dir)?.count(), 0);
+        // A reinstall would have downloaded the archive first. Only look for the
+        // archive: `cache_dir` also holds `git_cache/`, which `Config::setup` creates.
+        let archive = config
+            .cache_dir
+            .join("Godot_v4.2.1-stable_linux.x86_64.zip");
+        assert!(!archive.try_exists()?);
         Ok(())
     }
 
