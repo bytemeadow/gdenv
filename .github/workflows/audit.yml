@@ -2,8 +2,6 @@ name: Security audit
 
 on:
   workflow_dispatch: # Manually triggerable
-  schedule:
-    - cron: '0 0 * * *' # Run daily
   push:
     branches: [ main ]
     paths: # Only when these files have changed

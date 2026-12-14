@@ -22,11 +22,8 @@ pub struct EditorCommand {
 impl EditorCommand {
     pub async fn run(self, global_args: GlobalArgs) -> Result<()> {
         GodotRunner::init_with_custom_data_dir(global_args.datadir.as_deref())?
-            .godot_cli_arguments(Some(
-                std::iter::once("--editor".to_string())
-                    .chain(self.godot_arguments)
-                    .collect(),
-            ))
+            .editor(true)
+            .godot_cli_arguments((!self.godot_arguments.is_empty()).then_some(self.godot_arguments))
             .godot_version(
                 self.version
                     .map(|v| GodotVersion::new(&v, self.dotnet))

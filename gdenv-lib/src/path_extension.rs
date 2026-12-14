@@ -24,12 +24,12 @@ mod tests {
 
     #[test]
     fn test_to_absolute_with_absolute_path() -> Result<()> {
+        #[cfg(windows)]
+        let path = Path::new(r"C:\tmp\test_file.txt");
+        #[cfg(not(windows))]
         let path = Path::new("/tmp/test_file.txt");
         let working_dir = env::current_dir()?;
         let absolute = path.to_absolute(&working_dir)?;
-
-        #[cfg(windows)]
-        let path = Path::new(r"C:\tmp\test_file.txt");
 
         assert!(absolute.is_absolute());
         if cfg!(unix) {

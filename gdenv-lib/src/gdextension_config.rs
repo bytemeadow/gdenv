@@ -266,11 +266,11 @@ reloadable = {reloadable}
 }
 
 #[cfg(test)]
-mod tests {
+mod test_helpers {
     use super::*;
     use anyhow::Result;
 
-    fn create_test_directories() -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+    pub fn create_test_directories() -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
         let tempdir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
         let godot_project_path = tempdir.path().join("home/user/projects/godot_project_path");
         std::fs::create_dir_all(&godot_project_path)?;
@@ -279,6 +279,13 @@ mod tests {
 
         Ok((tempdir, godot_project_path, target_path))
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_helpers::*;
+    use super::*;
+    use anyhow::Result;
 
     #[test]
     fn test_create() -> Result<()> {
