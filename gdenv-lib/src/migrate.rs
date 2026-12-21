@@ -69,11 +69,11 @@ fn write_data_format_version(version: &Version) -> Result<()> {
     let data_format_version_file = config.data_dir_format_version_file;
     fs::create_dir_all(data_format_version_file.parent().context(format!(
         "Failed to create parent directory for data format version file: {}",
-        &data_format_version_file.to_string_lossy()
+        data_format_version_file.to_string_lossy()
     ))?)?;
     fs::write(&data_format_version_file, version.to_string()).context(format!(
         "Could not write the data format version file: {}",
-        &data_format_version_file.to_str().unwrap_or("?")
+        data_format_version_file.to_str().unwrap_or("?")
     ))
 }
 

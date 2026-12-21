@@ -14,7 +14,7 @@ tokio.workspace = true
 
 # HTTP client for downloads and GitHub API
 reqwest.workspace = true
-futures-util.workspace = true
+aws-lc-rs.workspace = true
 
 # JSON serialization
 serde.workspace = true
@@ -60,7 +60,7 @@ tracing-indicatif.workspace = true
 # TOML serialization
 toml.workspace = true
 documented.workspace = true
+# Temporary download files that delete themselves unless persisted
+tempfile.workspace = true
 
 [dev-dependencies]
-# Easy temporary directory handling for tests
-tempfile.workspace = true

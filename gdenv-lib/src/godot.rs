@@ -1,6 +1,53 @@
 //! Utility functions for working with downloaded Godot releases.
 
 use crate::godot_version::GodotVersion;
+use anyhow::{Context, Result};
+use once_cell::sync::Lazy;
+use regex::Regex;
+
+/// The start of an editor archive name, `Godot_v<version>[_stable]_[mono_]`,
+/// with the version and the `mono_` marker captured by name.
+pub const ASSET_NAME_PREFIX: &str = r"Godot_v(?P<version>[^_]+)(?:_stable)?_(?P<mono>mono_)?";
+
+static ASSET_NAME_PREFIX_REGEX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(&format!("^{ASSET_NAME_PREFIX}")).unwrap());
+
+/// Declares what to install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GodotSelector {
+    /// A version: gdenv chooses the asset for the platform
+    Version(GodotVersion),
+    /// An exact release asset: The version is derived from the asset name.
+    Asset { name: String, version: GodotVersion },
+}
+
+impl GodotSelector {
+    /// Selects an exact release asset such as `Godot_v4.6.0-stable_mono_win64.zip`,
+    /// taking the version, and whether it is .NET, from its name.
+    pub fn from_asset_name(name: &str) -> Result<Self> {
+        let parts = ASSET_NAME_PREFIX_REGEX
+            .captures(name)
+            .with_context(|| format!("Can't read a Godot version from asset name '{name}'"))?;
+        let version = GodotVersion::new(&parts["version"], parts.name("mono").is_some())?;
+        Ok(Self::Asset {
+            name: name.to_string(),
+            version,
+        })
+    }
+
+    pub fn version(&self) -> &GodotVersion {
+        match self {
+            Self::Version(version) | Self::Asset { version, .. } => version,
+        }
+    }
+
+    pub fn asset_name(&self) -> Option<&str> {
+        match self {
+            Self::Version(_) => None,
+            Self::Asset { name, .. } => Some(name),
+        }
+    }
+}
 
 /// Get the platform suffix for the current OS and architecture
 pub fn platform_suffix(os: &str, arch: &str) -> &'static str {
@@ -19,38 +66,37 @@ pub fn platform_suffix(os: &str, arch: &str) -> &'static str {
     }
 }
 
-/// Get platform patterns for asset matching, in order of preference
-pub fn get_platform_patterns(os: &str, arch: &str) -> Vec<&'static str> {
+/// Regex fragments identifying the editor archive for a platform, in order of
+/// preference (earlier entries win; later ones are compatible fallbacks such as
+/// x64 builds on Windows ARM or Intel builds on Apple Silicon via Rosetta).
+///
+/// Each fragment must match the whole platform part of an asset name, i.e. the
+/// text between `Godot_v<version>[_mono]_` and the optional `.exe` and the `.zip`
+/// extension. Names with anything extra there (`.debugsymbols`, `.dSYM`,
+/// `_headless`, `_server`, `_export_templates`, ...) never match, so new
+/// artifact types are ignored by default. An empty list means "unsupported".
+pub fn editor_platform_tokens(os: &str, arch: &str) -> Vec<&'static str> {
+    const LINUX_X86_64: &str = r"linux[._]x86_64|x11[._]64|linux\.64";
+    const LINUX_X86_32: &str = r"linux[._]x86_32|x11[._]32|linux\.32";
     match (os, arch) {
-        ("windows", "x86_64") => vec!["win64"],
-        ("windows", "x86") => vec!["win32", "win64"], // Fallback to 64-bit if 32-bit not available
-        ("macos", _) => vec!["macos"],                // macOS universal binaries
-        ("linux", "x86_64") => vec!["linux.x86_64", "linux_x86_64", "linux"], // Prefer specific, fallback to generic
-        ("linux", "x86") => vec![
-            "linux.x86_32",
-            "linux_x86_32",
-            "linux.x86_64",
-            "linux_x86_64",
-            "linux",
+        ("windows", "x86") => vec!["win32"],
+        ("windows", "aarch64") => vec!["windows_arm64", "win64"],
+        ("windows", _) => vec!["win64"],
+        ("macos", "x86_64") => vec![
+            r"(?:macos|osx)\.universal",
+            r"macos\.x86_64",
+            r"osx\.64|osx64|osx\.fat",
         ],
-        ("linux", "arm") => vec![
-            "linux.arm32",
-            "linux_arm32",
-            "linux.arm64",
-            "linux_arm64",
-            "linux",
-        ], // ARM32 preferred, but ARM64 compatible
-        ("linux", "aarch64") => vec![
-            "linux.arm64",
-            "linux_arm64",
-            "linux.x86_64",
-            "linux_x86_64",
-            "linux",
-        ], // ARM64 preferred
-        // Fallbacks
-        ("windows", _) => vec!["win64", "win32"],
-        ("linux", _) => vec!["linux.x86_64", "linux"],
-        _ => vec!["linux.x86_64", "linux"], // Ultimate fallback
+        ("macos", _) => vec![
+            r"(?:macos|osx)\.universal",
+            r"macos\.arm64",
+            r"osx\.64|osx64|osx\.fat",
+        ],
+        ("linux", "x86") => vec![LINUX_X86_32],
+        ("linux", "arm") => vec![r"linux[._]arm32"],
+        ("linux", "aarch64") => vec![r"linux[._]arm64"],
+        ("linux", _) => vec![LINUX_X86_64],
+        _ => vec![],
     }
 }
 
@@ -120,6 +166,28 @@ mod tests {
     use anyhow::Result;
 
     #[test]
+    fn test_selector_from_asset_name() -> Result<()> {
+        let cases = [
+            ("Godot_v4.6.0-stable_win64.exe.zip", "4.6.0", false),
+            ("Godot_v4.6.0-stable_mono_win64.zip", "4.6.0", true),
+            ("Godot_v4.8-rc2_linux.x86_64.zip", "4.8-rc2", false),
+            ("Godot_v4.8-rc2_mono_linux_x86_64.zip", "4.8-rc2", true),
+            ("Godot_v3.5.3-stable_osx.universal.zip", "3.5.3", false),
+        ];
+        for (asset, version, is_dotnet) in cases {
+            let selector = GodotSelector::from_asset_name(asset)?;
+            assert_eq!(
+                selector.version(),
+                &GodotVersion::new(version, is_dotnet)?,
+                "{asset}"
+            );
+            assert_eq!(selector.asset_name(), Some(asset));
+        }
+        assert!(GodotSelector::from_asset_name("not-a-godot-asset.zip").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn test_archive_names() -> Result<()> {
         let v1 = GodotVersion::new("4.2.1", false)?;
         let archive = godot_archive_name(&v1);
@@ -161,33 +229,12 @@ mod tests {
     }
 
     #[test]
-    fn test_platform_patterns_detection() {
-        // Test that we get valid platform patterns (this tests the current system)
-        let patterns = get_platform_patterns(std::env::consts::OS, std::env::consts::ARCH);
-        assert!(!patterns.is_empty());
-
-        // All patterns should be non-empty strings
-        for pattern in &patterns {
-            assert!(!pattern.is_empty());
+    fn test_editor_platform_tokens_for_current_system() {
+        let tokens = editor_platform_tokens(std::env::consts::OS, std::env::consts::ARCH);
+        assert!(!tokens.is_empty());
+        for token in &tokens {
+            assert!(regex::Regex::new(token).is_ok(), "invalid regex: {token}");
         }
-
-        // Should contain at least one valid pattern
-        let valid_patterns = [
-            "win64",
-            "win32",
-            "macos",
-            "linux.x86_64",
-            "linux.x86_32",
-            "linux.arm32",
-            "linux.arm64",
-            "linux",
-        ];
-
-        let has_valid_pattern = patterns.iter().any(|p| valid_patterns.contains(p));
-        assert!(
-            has_valid_pattern,
-            "No valid patterns found in: {patterns:?}"
-        );
     }
 
     #[test]

@@ -6,6 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `gdenv` is a Rust CLI tool for installing and switching between multiple versions of Godot. It is inspired by `xcodes` for Xcode version management.
 
+See [DESIGN_REQUIREMENTS.md](DESIGN_REQUIREMENTS.md) for the use cases this tool must support (standalone CLI version management, project-scoped operation via `gdenv.toml`, embedding `gdenv-lib` as a launcher binary in a Godot-Rust project, and GDExtension discoverability) and which parts of the design are load-bearing requirements versus swappable implementation detail. Consult it before refactoring `gdenv-lib`'s public API.
+
 ## Commands
 
 ```bash

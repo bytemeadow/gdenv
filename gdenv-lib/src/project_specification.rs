@@ -2,8 +2,9 @@
 
 use crate::cargo::CargoInfoProvider;
 use crate::gdextension_config::GdExtensionConfig;
+use crate::godot::GodotSelector;
 use crate::godot_version::GodotVersion;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use documented::{Documented, DocumentedFieldsOpt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -35,8 +36,8 @@ pub struct ProjectSpecification {
     /// Path to the project specification file.
     /// If None, no `gdenv.toml` file was found, so gdenv will use the current directory.
     pub spec_file_path: Option<PathBuf>,
-    /// Godot version to use when running the project.
-    pub godot_version: GodotVersion,
+    /// Godot version, or exact release asset, to use when running the project.
+    pub godot_selector: GodotSelector,
     /// Path to the Godot project directory.
     pub godot_project_dir: PathBuf,
     /// Additional arguments to pass to the Godot executable.
@@ -74,13 +75,21 @@ pub struct ProjectSpecificationToml {
 #[serde(deny_unknown_fields)]
 pub struct SpecGodot {
     /// # Godot version to use when running the project.
-    /// # Required.
+    /// # Required, unless `asset_name` is given.
     /// version = "4.6.0-stable"
-    pub version: String,
+    pub version: Option<String>,
 
     /// # Whether to use the .NET version of Godot. Optional.
     /// #dotnet = false
     pub dotnet: Option<bool>,
+
+    /// # Override the asset file and Godot version gdenv would have picked for your platform.
+    /// # See for asset names: https://github.com/godotengine/godot-builds/releases.
+    /// # A workaround for when gdenv picks the wrong archive or finds none.
+    /// # Conflicts with `version` and `dotnet`.
+    /// # Example: Godot_v4.8-rc2_win64.exe.zip
+    /// #asset_name = ""
+    pub asset_name: Option<String>,
 
     /// # Path to the Godot project directory. Optional. Example: "./godot"
     /// #project_dir = "."
@@ -264,14 +273,15 @@ pub fn load_godot_project_spec<P: CargoInfoProvider>(
                 "Failed to parse Godot project configuration file gdenv.toml: {}",
                 file_path.display()
             ))?;
+            let selector = godot_selector(&spec.godot).context(format!(
+                "Invalid [godot] section in {}",
+                file_path.display()
+            ))?;
             let project_dir = spec.godot.project_dir.unwrap_or(PathBuf::from("."));
             Ok(ProjectSpecification {
                 project_root_dir: dir_path,
                 spec_file_path: Some(file_path.clone()),
-                godot_version: GodotVersion::new(
-                    &spec.godot.version,
-                    spec.godot.dotnet.unwrap_or(false),
-                )?,
+                godot_selector: selector,
                 godot_project_dir: project_dir.clone(),
                 run_args: spec.godot.run_args.unwrap_or_default(),
                 editor_args: spec.godot.editor_args.unwrap_or_default(),
@@ -298,7 +308,10 @@ pub fn load_godot_project_spec<P: CargoInfoProvider>(
             Ok(ProjectSpecification {
                 project_root_dir: dir_path,
                 spec_file_path: Some(file_path),
-                godot_version: GodotVersion::new(version, dotnet == "dotnet" || dotnet == "mono")?,
+                godot_selector: GodotSelector::Version(GodotVersion::new(
+                    version,
+                    dotnet == "dotnet" || dotnet == "mono",
+                )?),
                 godot_project_dir: PathBuf::from("."),
                 run_args: vec![],
                 editor_args: vec![],
@@ -307,6 +320,22 @@ pub fn load_godot_project_spec<P: CargoInfoProvider>(
                 addons: HashMap::default(),
             })
         }
+    }
+}
+
+/// A `[godot]` section names the Godot to use by version or by asset, never both.
+fn godot_selector(godot: &SpecGodot) -> Result<GodotSelector> {
+    match (&godot.version, &godot.asset_name) {
+        (Some(version), None) => Ok(GodotSelector::Version(GodotVersion::new(
+            version,
+            godot.dotnet.unwrap_or(false),
+        )?)),
+        (None, Some(asset_name)) if godot.dotnet.is_some() => {
+            bail!("`dotnet` can't be set with `asset_name`; '{asset_name}' already says")
+        }
+        (None, Some(asset_name)) => GodotSelector::from_asset_name(asset_name),
+        (Some(_), Some(_)) => bail!("Set either `version` or `asset_name`, not both."),
+        (None, None) => bail!("Set either `version` or `asset_name`."),
     }
 }
 
@@ -396,11 +425,71 @@ fn find_godot_project_spec(start_path: &Path) -> Result<SpecFileType, ProjectSpe
 }
 
 #[cfg(test)]
+mod test_helpers {
+    use super::*;
+    use anyhow::bail;
+
+    pub fn load_godot_section(
+        godot_section: &str,
+    ) -> Result<ProjectSpecification, ProjectSpecError> {
+        let tmp_dir = tempfile::Builder::new().prefix("gdenv-test").tempdir()?;
+        fs::write(
+            tmp_dir.path().join("gdenv.toml"),
+            format!("[godot]\n{godot_section}\n"),
+        )?;
+        load_godot_project_spec(tmp_dir.path(), |_| bail!("no cargo needed"))
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_helpers::*;
     use super::*;
     use crate::cargo::CargoInfo;
     use crate::godot_version::GodotVersion;
     use anyhow::bail;
+
+    /// `gdenv_schema.toml` is checked in so the options can be read on GitHub.
+    #[test]
+    fn test_schema_file_matches_the_generated_documentation() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gdenv_schema.toml");
+        let normalize = |text: &str| text.replace("\r\n", "\n").trim_end().to_string();
+
+        assert_eq!(
+            normalize(&fs::read_to_string(path)?),
+            normalize(&spec_documentation()?),
+            "gdenv_schema.toml is out of date. Regenerate it with `gdenv schema`."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_godot_section_asset_name_decides_the_version() -> Result<()> {
+        let spec = load_godot_section(r#"asset_name = "Godot_v4.8-rc2_mono_win64.zip""#)?;
+        assert_eq!(
+            spec.godot_selector,
+            GodotSelector::from_asset_name("Godot_v4.8-rc2_mono_win64.zip")?
+        );
+        assert_eq!(
+            spec.godot_selector.version(),
+            &GodotVersion::new("4.8-rc2", true)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_godot_section_needs_exactly_one_of_version_and_asset_name() {
+        let both = "version = \"4.6.0\"\nasset_name = \"Godot_v4.6.0-stable_win64.exe.zip\"";
+        assert!(load_godot_section(both).is_err());
+        assert!(load_godot_section("").is_err());
+        assert!(load_godot_section("dotnet = true").is_err());
+    }
+
+    #[test]
+    fn test_godot_section_dotnet_is_not_allowed_with_asset_name() {
+        let section = "dotnet = true\nasset_name = \"Godot_v4.6.0-stable_mono_win64.zip\"";
+        assert!(load_godot_section(section).is_err());
+    }
 
     #[test]
     fn test_gdenv_toml_project_spec_full() -> Result<()> {
@@ -449,7 +538,7 @@ path = "../local-project"
         let expected_spec = ProjectSpecification {
             project_root_dir: tmp_dir.path().to_path_buf(),
             spec_file_path: Some(version_file),
-            godot_version: GodotVersion::new("4.6.0", true)?,
+            godot_selector: GodotSelector::Version(GodotVersion::new("4.6.0", true)?),
             godot_project_dir: PathBuf::from("./godot"),
             run_args: vec!["arg1".to_string(), "arg2".to_string()],
             editor_args: vec!["arg3".to_string(), "arg4".to_string()],
@@ -544,7 +633,11 @@ version = "4.6.0"
         fs::write(version_file, str_spec)?;
         let spec =
             load_godot_project_spec(tmp_dir.path(), |_| bail!("Test lambda not implemented."))?;
-        assert_eq!(spec.godot_version, GodotVersion::new("4.6.0", false)?);
+        assert_eq!(
+            spec.godot_selector.version(),
+            &GodotVersion::new("4.6.0", false)?
+        );
+        assert_eq!(spec.godot_selector.asset_name(), None);
         Ok(())
     }
 
@@ -570,7 +663,10 @@ version = "4.6.0"
         let spec =
             load_godot_project_spec(tmp_dir.path(), |_| bail!("Test lambda not implemented."))?;
 
-        assert_eq!(spec.godot_version, GodotVersion::new("4.6.0-stable", true)?);
+        assert_eq!(
+            spec.godot_selector.version(),
+            &GodotVersion::new("4.6.0-stable", true)?
+        );
 
         Ok(())
     }
@@ -586,8 +682,8 @@ version = "4.6.0"
             load_godot_project_spec(tmp_dir.path(), |_| bail!("Test lambda not implemented."))?;
 
         assert_eq!(
-            spec.godot_version,
-            GodotVersion::new("4.6.0-stable", false)?
+            spec.godot_selector.version(),
+            &GodotVersion::new("4.6.0-stable", false)?
         );
 
         Ok(())

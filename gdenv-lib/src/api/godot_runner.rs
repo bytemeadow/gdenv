@@ -5,6 +5,7 @@ use crate::command_runner::{Command, CommandChain};
 use crate::config::Config;
 use crate::download_client::DownloadClient;
 use crate::github::GitHubClient;
+use crate::godot::GodotSelector;
 use crate::godot_version::GodotVersion;
 use crate::installer::ensure_installed;
 use crate::path_extension::PathExt;
@@ -30,6 +31,7 @@ pub struct GodotRunner<D: DownloadClient> {
     godot_cli_arguments: Option<Vec<String>>,
     godot_project_path: Option<PathBuf>,
     pre_import: bool,
+    editor: bool,
 }
 
 impl<D: DownloadClient> GodotRunner<D> {
@@ -68,9 +70,11 @@ impl<D: DownloadClient> GodotRunner<D> {
                     ProjectSpecError::NotFound => Ok(ProjectSpecification {
                         project_root_dir: working_dir.to_path_buf(),
                         spec_file_path: None,
-                        godot_version: self.godot_version.clone().context(
-                            "No Godot version specified and no configuration file found.",
-                        )?,
+                        godot_selector: GodotSelector::Version(
+                            self.godot_version.clone().context(
+                                "No Godot version specified and no configuration file found.",
+                            )?,
+                        ),
                         godot_project_dir: working_dir.to_path_buf(),
                         run_args: vec![],
                         editor_args: vec![],
@@ -92,14 +96,19 @@ impl<D: DownloadClient> GodotRunner<D> {
 
         let project_spec = ProjectSpecification {
             spec_file_path: spec_from_file.spec_file_path.clone(),
-            godot_version: self
+            godot_selector: self
                 .godot_version
                 .clone()
-                .unwrap_or(spec_from_file.godot_version),
+                .map(GodotSelector::Version)
+                .unwrap_or(spec_from_file.godot_selector),
             run_args: self
                 .godot_cli_arguments
                 .clone()
                 .unwrap_or(spec_from_file.run_args),
+            editor_args: self
+                .godot_cli_arguments
+                .clone()
+                .unwrap_or(spec_from_file.editor_args),
             godot_project_dir: self
                 .godot_project_path
                 .clone()
@@ -116,11 +125,11 @@ impl<D: DownloadClient> GodotRunner<D> {
         }
 
         let executable_path =
-            ensure_installed(config, &project_spec.godot_version, download_client, false)
+            ensure_installed(config, &project_spec.godot_selector, download_client, false)
                 .await
                 .context(format!(
                     "Failed to install Godot version {}",
-                    project_spec.godot_version
+                    project_spec.godot_selector.version()
                 ))?;
 
         let mut command_chain = CommandChain::new();
@@ -143,12 +152,18 @@ impl<D: DownloadClient> GodotRunner<D> {
             });
         }
 
+        let extra_args = if self.editor {
+            &project_spec.editor_args
+        } else {
+            &project_spec.run_args
+        };
         command_chain.append(Command {
             executable: executable_path,
             working_dir: project_spec.godot_project_dir.clone(),
             args: ["--path".to_string(), ".".to_string()]
                 .into_iter()
-                .chain(project_spec.run_args.iter().cloned())
+                .chain(self.editor.then(|| "--editor".to_string()))
+                .chain(extra_args.iter().cloned())
                 .collect(),
             failure_message: None,
         });
@@ -191,6 +206,11 @@ impl<D: DownloadClient> GodotRunner<D> {
     pub fn pre_import(self, pre_import: bool) -> Self {
         Self { pre_import, ..self }
     }
+
+    /// Launch the Godot editor (`--editor`) using `editor_args` instead of `run_args`.
+    pub fn editor(self, editor: bool) -> Self {
+        Self { editor, ..self }
+    }
 }
 
 impl<D: DownloadClient> Default for GodotRunner<D> {
@@ -202,6 +222,7 @@ impl<D: DownloadClient> Default for GodotRunner<D> {
             godot_cli_arguments: None,
             godot_project_path: None,
             pre_import: true,
+            editor: false,
         }
     }
 }
@@ -228,12 +249,13 @@ impl GodotRunner<GitHubClient> {
             godot_cli_arguments: None,
             godot_project_path: None,
             pre_import: true,
+            editor: false,
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod test_helpers {
     use super::*;
     use crate::installer::get_executable_path;
     use crate::test_helpers::mock_download_client::MockDownloadClient;
@@ -242,37 +264,7 @@ mod tests {
     use std::path::Path;
     use tempfile::TempDir;
 
-    #[tokio::test]
-    async fn test_create_from_project_root() -> Result<()> {
-        let (tmp_dir, project_dir, godot_project_dir, config, runner) = initialize_project()?;
-        let command_chain = runner.build_at(&project_dir).await?;
-        verify_project(
-            tmp_dir,
-            project_dir,
-            godot_project_dir,
-            &config,
-            command_chain,
-        )?;
-        Ok(())
-    }
-
-    /// Verify that running gdenv from a subdirectory within a gdenv.toml project uses
-    /// gdenv.toml's location as the working directory.
-    #[tokio::test]
-    async fn test_create_from_sub_directory() -> Result<()> {
-        let (tmp_dir, project_dir, godot_project_dir, config, runner) = initialize_project()?;
-        let command_chain = runner.build_at(&godot_project_dir).await?;
-        verify_project(
-            tmp_dir,
-            project_dir,
-            godot_project_dir,
-            &config,
-            command_chain,
-        )?;
-        Ok(())
-    }
-
-    fn initialize_project() -> Result<(
+    pub fn initialize_project() -> Result<(
         TempDir,
         PathBuf,
         PathBuf,
@@ -287,14 +279,14 @@ mod tests {
         copy_dir_all("test-data/godot_runner_mock_project", &project_dir)
             .context("Failed to copy test data")?;
 
-        let config = Config::setup(Some(&data_dir))?;
+        let config = MockDownloadClient::config(&data_dir)?;
         let runner = GodotRunner::default()
             .config(Some(config.clone()))
             .download_client(Some(MockDownloadClient));
         Ok((tmp_dir, project_dir, godot_project_dir, config, runner))
     }
 
-    fn verify_project(
+    pub fn verify_project(
         _tmp_dir: TempDir,
         _project_dir: PathBuf,
         godot_project_dir: PathBuf,
@@ -331,7 +323,7 @@ mod tests {
         Ok(())
     }
 
-    fn copy_dir_all(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
+    pub fn copy_dir_all(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
         fs::create_dir_all(&dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
@@ -342,6 +334,71 @@ mod tests {
                 fs::copy(entry.path(), dst.as_ref().join(entry.file_name()))?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_helpers::*;
+    use anyhow::Result;
+
+    #[tokio::test]
+    async fn test_create_from_project_root() -> Result<()> {
+        let (tmp_dir, project_dir, godot_project_dir, config, runner) = initialize_project()?;
+        let command_chain = runner.build_at(&project_dir).await?;
+        verify_project(
+            tmp_dir,
+            project_dir,
+            godot_project_dir,
+            &config,
+            command_chain,
+        )?;
+        Ok(())
+    }
+
+    /// Verify that running gdenv from a subdirectory within a gdenv.toml project uses
+    /// gdenv.toml's location as the working directory.
+    #[tokio::test]
+    async fn test_create_from_sub_directory() -> Result<()> {
+        let (tmp_dir, project_dir, godot_project_dir, config, runner) = initialize_project()?;
+        let command_chain = runner.build_at(&godot_project_dir).await?;
+        verify_project(
+            tmp_dir,
+            project_dir,
+            godot_project_dir,
+            &config,
+            command_chain,
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_editor_mode_adds_editor_flag() -> Result<()> {
+        let (_tmp_dir, project_dir, _godot_project_dir, _config, runner) = initialize_project()?;
+        let command_chain = runner.editor(true).build_at(&project_dir).await?;
+        assert_eq!(
+            command_chain.commands().last().unwrap().args,
+            vec!["--path", ".", "--editor"]
+        );
+        Ok(())
+    }
+
+    /// CLI arguments replace `run_args` in run mode and `editor_args` in editor mode.
+    #[tokio::test]
+    async fn test_cli_arguments_follow_the_mode() -> Result<()> {
+        let (_tmp_dir, project_dir, _godot_project_dir, _config, runner) = initialize_project()?;
+        let runner = runner.godot_cli_arguments(Some(vec!["--verbose".to_string()]));
+        let run_chain = runner.build_at(&project_dir).await?;
+        assert_eq!(
+            run_chain.commands().last().unwrap().args,
+            vec!["--path", ".", "--verbose"]
+        );
+        let editor_chain = runner.editor(true).build_at(&project_dir).await?;
+        assert_eq!(
+            editor_chain.commands().last().unwrap().args,
+            vec!["--path", ".", "--editor", "--verbose"]
+        );
         Ok(())
     }
 }
